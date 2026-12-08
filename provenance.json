@@ -1,10 +1,10 @@
 {
   "schema_version": 2,
-  "source_commit": "1eb20f6aab4887b3e8cf13383761e3e6d97a826a",
+  "source_commit": "8ab5823f421e7d809be21ab6b5539c6b74d2eaf7",
   "native_interface_crate": "azure_data_cosmos_driver_native",
-  "native_interface_version": "0.3.0",
+  "native_interface_version": "0.4.0",
   "rust_driver_crate": "azure_data_cosmos_driver",
-  "rust_driver_version": "1.1.0-beta.3",
+  "rust_driver_version": "1.1.1",
   "rust_toolchain": {
     "provider": "microsoft",
     "manager": "msrustup",
@@ -21,8 +21,8 @@
       "triple": "x86_64-unknown-linux-gnu",
       "module_path": "linux/amd64",
       "static_library_path": "linux/amd64/libazurecosmosdriver.a",
-      "static_library_sha256": "9e6c037195dbc41a5531988aa65e17b9e13afdfe7f8b0f29cdf4d5f9ea48530b",
-      "header_sha256": "975e9de7abacd30a5c06abcd66b414e0f7272578d6820a965451a0579662895b",
+      "static_library_sha256": "8cf75d9b37764a0da4e21c085d6219a1cc6cb75d900a2b795df8d3367f30a1a4",
+      "header_sha256": "03714439d214acfea549f3103c1cd0f9c9f190672dd3933a647a7c27e32224a3",
       "toolchain": {
         "selected_toolchain": "ms-prod-1.95",
         "sysroot": "/mnt/vss/_work/_temp/msrustup_home/packages/rust.tools.stable-compat-x86_64-unknown-linux-gnu.1.95.0-ms-20260618.5/tools",
@@ -44,8 +44,8 @@
       "triple": "aarch64-unknown-linux-gnu",
       "module_path": "linux/arm64",
       "static_library_path": "linux/arm64/libazurecosmosdriver.a",
-      "static_library_sha256": "d100fed3bf1a96cbc2dbd8bcb7a8d0604e7060815d1dceff48c065bd23cff142",
-      "header_sha256": "975e9de7abacd30a5c06abcd66b414e0f7272578d6820a965451a0579662895b",
+      "static_library_sha256": "2df8df09bb517198a2211b77b1510bdfea2034de3469255147c5adc8cc919691",
+      "header_sha256": "03714439d214acfea549f3103c1cd0f9c9f190672dd3933a647a7c27e32224a3",
       "toolchain": {
         "selected_toolchain": "ms-prod-1.95",
         "sysroot": "/mnt/vss/_work/_temp/msrustup_home/packages/rust.tools.stable-compat-x86_64-unknown-linux-gnu.1.95.0-ms-20260618.5/tools",
@@ -67,8 +67,8 @@
       "triple": "aarch64-apple-darwin",
       "module_path": "darwin/arm64",
       "static_library_path": "darwin/arm64/libazurecosmosdriver.a",
-      "static_library_sha256": "310322d2a87c690b60b0ce8e4cfd080f20c393b795a3c05aaa518c3a2b9ae327",
-      "header_sha256": "975e9de7abacd30a5c06abcd66b414e0f7272578d6820a965451a0579662895b",
+      "static_library_sha256": "42c783f0d8372322b53ca1fe560dd68286cb7a4a22476de3e6ccc905e1c41a8e",
+      "header_sha256": "03714439d214acfea549f3103c1cd0f9c9f190672dd3933a647a7c27e32224a3",
       "toolchain": {
         "selected_toolchain": "ms-prod-1.95",
         "sysroot": "/Users/runner/work/_temp/msrustup_home/packages/rust.tools.stable-llvm-aarch64-apple-darwin.1.95.0-ms-20260618.5/tools",
@@ -90,8 +90,8 @@
       "triple": "x86_64-unknown-linux-musl",
       "module_path": "linux/amd64-musl",
       "static_library_path": "linux/amd64-musl/libazurecosmosdriver.a",
-      "static_library_sha256": "819ab99ea76f9d65d9e3aafc3f3d41cd6a534f5bac0d0a07d22aa63e1a0f0a71",
-      "header_sha256": "975e9de7abacd30a5c06abcd66b414e0f7272578d6820a965451a0579662895b",
+      "static_library_sha256": "cc192249f445dfcce91ba727d95df63bc88bf52cdbf3b418d733f04e2c29b5f9",
+      "header_sha256": "03714439d214acfea549f3103c1cd0f9c9f190672dd3933a647a7c27e32224a3",
       "toolchain": {
         "selected_toolchain": "ms-prod-1.95",
         "sysroot": "/mnt/vss/_work/_temp/msrustup_home/packages/rust.tools.stable-compat-x86_64-unknown-linux-gnu.1.95.0-ms-20260618.5/tools",
@@ -113,8 +113,8 @@
       "triple": "aarch64-unknown-linux-musl",
       "module_path": "linux/arm64-musl",
       "static_library_path": "linux/arm64-musl/libazurecosmosdriver.a",
-      "static_library_sha256": "7e1d1898f33b2e2909c5954c916411f995c7bd4fc408bb23b5bb301df4f6dcef",
-      "header_sha256": "975e9de7abacd30a5c06abcd66b414e0f7272578d6820a965451a0579662895b",
+      "static_library_sha256": "2101ea3a188b980ce122fde33284c1a07b159784778d3ef6596784a680654492",
+      "header_sha256": "03714439d214acfea549f3103c1cd0f9c9f190672dd3933a647a7c27e32224a3",
       "toolchain": {
         "selected_toolchain": "ms-prod-1.95",
         "sysroot": "/mnt/vss/_work/_temp/msrustup_home/packages/rust.tools.stable-compat-x86_64-unknown-linux-gnu.1.95.0-ms-20260618.5/tools",
