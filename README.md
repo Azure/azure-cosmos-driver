@@ -52,13 +52,24 @@ Validation also rejects undeclared files under the generated platform roots and
 prevents a pull request from deleting or removing targets already published on
 its base branch.
 
-The validator requires the vendoring-safe provenance schema 2 layout introduced
+The validator accepts provenance schemas 2 and 3 with the vendoring-safe layout introduced
 by
 [`Azure/azure-sdk-for-rust#5289`](https://github.com/Azure/azure-sdk-for-rust/pull/5289).
 Each module contains `libazurecosmosdriver.a` and `azurecosmosdriver.h` at its
 root, links with `-L${SRCDIR}`, and records the exact archive path and Rust
 toolchain in `provenance.json`. Legacy `native/` directories, `.syso` files, and
 schema 1 manifests are rejected.
+
+Schema 3 adds per-module evidence, bound by SHA-256 in `provenance.json`.
+Every target must include the same set: `NOTICE.txt`, the complete SBOM bundle,
+or both. Once published, evidence cannot be removed in a later release.
+The bundle contains the original 1ES manifests (`sbom.spdx.json` and
+`sbom.spdx3.json`) and a component inventory (`libazurecosmosdriver.spdx.json`).
+All three must identify the module's archive by SHA-256. The validator also
+matches the root SPDX 2.2 manifest's external references to published SBOMs.
+The component inventory reports declared licenses for Cargo runtime candidates
+and identified toolchain components, not a legal conclusion or proof that
+every dependency was linked.
 
 Run the checks locally with:
 

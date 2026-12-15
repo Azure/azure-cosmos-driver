@@ -6,6 +6,7 @@ package main
 import (
 	"bufio"
 	"bytes"
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -22,9 +23,24 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"unicode/utf8"
 )
 
-const moduleRoot = "github.com/Azure/azure-cosmos-driver"
+const (
+	moduleRoot = "github.com/Azure/azure-cosmos-driver"
+	noticeFile = "NOTICE.txt"
+	// sbomFile and sbom3File are the target's 1ES SPDX 2.2 and SPDX 3.0 SBOMs.
+	sbomFile  = "sbom.spdx.json"
+	sbom3File = "sbom.spdx3.json"
+	// The component SBOM records declared licenses for runtime candidates,
+	// not a definitive list of code retained by the linker.
+	componentSBOMFile = "libazurecosmosdriver.spdx.json"
+	rootSBOMPath      = "_manifest/spdx_2.2/manifest.spdx.json"
+
+	// evidenceSchemaVersion is the first provenance schema that binds
+	// per-module release evidence (NOTICE.txt and SBOMs) by hash.
+	evidenceSchemaVersion = 3
+)
 
 var (
 	sha256Line = regexp.MustCompile(`^([0-9a-fA-F]{64})  ([^[:cntrl:]]+)$`)
@@ -50,7 +66,38 @@ type provenanceTarget struct {
 	StaticLibraryPath   string          `json:"static_library_path"`
 	StaticLibrarySHA256 string          `json:"static_library_sha256"`
 	HeaderSHA256        string          `json:"header_sha256"`
+	NoticeSHA256        string          `json:"notice_sha256,omitempty"`
+	SBOMSHA256          string          `json:"sbom_sha256,omitempty"`
+	SBOMSPDX3SHA256     string          `json:"sbom_spdx3_sha256,omitempty"`
+	ComponentSBOMSHA256 string          `json:"component_sbom_sha256,omitempty"`
 	Toolchain           targetToolchain `json:"toolchain"`
+}
+
+// moduleEvidence is an optional per-module file that provenance binds by hash.
+type moduleEvidence struct {
+	file     string
+	field    string
+	sha256   string
+	validate func(root, filename string, target provenanceTarget) error
+}
+
+func targetEvidence(target provenanceTarget) []moduleEvidence {
+	return []moduleEvidence{
+		{noticeFile, "notice_sha256", target.NoticeSHA256, validateNoticeFile},
+		{sbomFile, "sbom_sha256", target.SBOMSHA256, validateSPDX22File},
+		{sbom3File, "sbom_spdx3_sha256", target.SBOMSPDX3SHA256, validateSPDX3File},
+		{componentSBOMFile, "component_sbom_sha256", target.ComponentSBOMSHA256, validateComponentSBOMFile},
+	}
+}
+
+func boundEvidenceFiles(target provenanceTarget) []string {
+	var files []string
+	for _, evidence := range targetEvidence(target) {
+		if evidence.sha256 != "" {
+			files = append(files, evidence.file)
+		}
+	}
+	return files
 }
 
 type provenanceToolchain struct {
@@ -146,7 +193,8 @@ func validateIntegrityAgainstBase(root, baseRef string, output io.Writer) error 
 	targetIDs := make(map[string]struct{}, len(repo.provenance.Targets))
 	targetTriples := make(map[string]struct{}, len(repo.provenance.Targets))
 	var releaseHeaderHash string
-	for _, target := range repo.provenance.Targets {
+	var releaseEvidence []string
+	for index, target := range repo.provenance.Targets {
 		if target.ID == "" || target.Triple == "" {
 			return errors.New("every provenance target must have a non-empty id and triple")
 		}
@@ -170,6 +218,15 @@ func validateIntegrityAgainstBase(root, baseRef string, output io.Writer) error 
 		}
 		if !sha256Hex.MatchString(target.HeaderSHA256) {
 			return fmt.Errorf("target %q has an invalid lowercase header_sha256", target.ID)
+		}
+		if err := validateTargetEvidence(repo.provenance.SchemaVersion, target); err != nil {
+			return err
+		}
+		evidence := boundEvidenceFiles(target)
+		if index == 0 {
+			releaseEvidence = evidence
+		} else if strings.Join(evidence, ",") != strings.Join(releaseEvidence, ",") {
+			return fmt.Errorf("target %q binds evidence [%s], but other targets bind [%s]", target.ID, strings.Join(evidence, ", "), strings.Join(releaseEvidence, ", "))
 		}
 		if err := validateTargetToolchain(repo.provenance.RustToolchain, target); err != nil {
 			return fmt.Errorf("target %q toolchain: %w", target.ID, err)
@@ -208,6 +265,9 @@ func validateIntegrityAgainstBase(root, baseRef string, output io.Writer) error 
 	}
 
 	if err := validateChecksums(repo); err != nil {
+		return err
+	}
+	if err := validateRootSBOMReferences(repo); err != nil {
 		return err
 	}
 
@@ -341,7 +401,7 @@ func decodeProvenanceDocument(reader io.Reader, allowLegacySchema bool) (provena
 	if err := ensureJSONEnd(decoder); err != nil {
 		return provenance{}, err
 	}
-	if manifest.SchemaVersion != 2 && !(allowLegacySchema && manifest.SchemaVersion == 1) {
+	if manifest.SchemaVersion != 2 && manifest.SchemaVersion != evidenceSchemaVersion && !(allowLegacySchema && manifest.SchemaVersion == 1) {
 		return provenance{}, fmt.Errorf("unsupported provenance schema_version %d", manifest.SchemaVersion)
 	}
 	if !commitHex.MatchString(manifest.SourceCommit) {
@@ -356,7 +416,7 @@ func decodeProvenanceDocument(reader io.Reader, allowLegacySchema bool) (provena
 	if manifest.RustDriverCrate != "azure_data_cosmos_driver" {
 		return provenance{}, fmt.Errorf("unexpected rust_driver_crate %q", manifest.RustDriverCrate)
 	}
-	if manifest.SchemaVersion == 2 {
+	if manifest.SchemaVersion >= 2 {
 		if err := validateProvenanceToolchain(manifest.RustToolchain); err != nil {
 			return provenance{}, fmt.Errorf("provenance rust_toolchain: %w", err)
 		}
@@ -437,6 +497,34 @@ func validateContinuity(base, current provenance) error {
 		if currentTarget.Triple != baseTarget.Triple {
 			return fmt.Errorf("previously published target %q triple cannot change from %q to %q", baseTarget.ID, baseTarget.Triple, currentTarget.Triple)
 		}
+		currentEvidence := targetEvidence(currentTarget)
+		for index, evidence := range targetEvidence(baseTarget) {
+			if evidence.sha256 != "" && currentEvidence[index].sha256 == "" {
+				return fmt.Errorf("previously published target %q cannot drop its %s", baseTarget.ID, evidence.file)
+			}
+		}
+	}
+	return nil
+}
+
+func validateTargetEvidence(schemaVersion int, target provenanceTarget) error {
+	for _, evidence := range targetEvidence(target) {
+		if evidence.sha256 == "" {
+			continue
+		}
+		if schemaVersion < evidenceSchemaVersion {
+			return fmt.Errorf("target %q declares %s, which requires provenance schema_version %d", target.ID, evidence.field, evidenceSchemaVersion)
+		}
+		if !sha256Hex.MatchString(evidence.sha256) {
+			return fmt.Errorf("target %q has an invalid lowercase %s", target.ID, evidence.field)
+		}
+	}
+	if schemaVersion >= evidenceSchemaVersion && len(boundEvidenceFiles(target)) == 0 {
+		return fmt.Errorf("target %q uses provenance schema_version %d but binds no module evidence", target.ID, schemaVersion)
+	}
+	hasSBOM := target.SBOMSHA256 != ""
+	if hasSBOM != (target.SBOMSPDX3SHA256 != "") || hasSBOM != (target.ComponentSBOMSHA256 != "") {
+		return fmt.Errorf("target %q must bind all three SBOMs (%s, %s, %s) or none", target.ID, sbomFile, sbom3File, componentSBOMFile)
 	}
 	return nil
 }
@@ -472,16 +560,21 @@ func validateModulePath(modulePath string) error {
 }
 
 func validateGeneratedLayout(root string, targets []provenanceTarget) error {
-	expected := make(map[string]struct{}, len(targets)*4)
+	expected := make(map[string]struct{}, len(targets)*5)
 	for _, target := range targets {
 		parts := strings.Split(target.ModulePath, "/")
 		goarch, _, _ := strings.Cut(parts[1], "-")
-		for _, relative := range []string{
+		files := []string{
 			path.Join(target.ModulePath, "go.mod"),
 			path.Join(target.ModulePath, fmt.Sprintf("link_%s_%s.go", parts[0], goarch)),
 			path.Join(target.ModulePath, "azurecosmosdriver.h"),
 			path.Join(target.ModulePath, "libazurecosmosdriver.a"),
-		} {
+		}
+		// Evidence files are accepted only when provenance binds them by hash.
+		for _, evidence := range boundEvidenceFiles(target) {
+			files = append(files, path.Join(target.ModulePath, evidence))
+		}
+		for _, relative := range files {
 			expected[relative] = struct{}{}
 		}
 	}
@@ -547,13 +640,24 @@ func validateModule(root string, target provenanceTarget) error {
 		}
 	}
 
-	hashChecks := []struct {
+	type hashCheck struct {
 		description string
 		filename    string
 		expected    string
-	}{
+	}
+	hashChecks := []hashCheck{
 		{"static library", requiredFiles["static library"], target.StaticLibrarySHA256},
 		{"root header", requiredFiles["root header"], target.HeaderSHA256},
+	}
+	for _, evidence := range targetEvidence(target) {
+		if evidence.sha256 == "" {
+			continue
+		}
+		filename := filepath.Join(moduleDirectory, evidence.file)
+		if err := evidence.validate(root, filename, target); err != nil {
+			return fmt.Errorf("target %q %s: %w", target.ID, evidence.file, err)
+		}
+		hashChecks = append(hashChecks, hashCheck{evidence.file, filename, evidence.sha256})
 	}
 	for _, check := range hashChecks {
 		actual, err := hashFile(check.filename)
@@ -905,9 +1009,244 @@ func validateNativeSmoke(root string, output io.Writer) error {
 	return nil
 }
 
+func validateNoticeFile(root, filename string, _ provenanceTarget) error {
+	if err := requireRegularFile(root, filename); err != nil {
+		return err
+	}
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	if len(bytes.TrimSpace(contents)) == 0 {
+		return errors.New("must not be empty")
+	}
+	if !utf8.Valid(contents) {
+		return errors.New("must be valid UTF-8")
+	}
+	return nil
+}
+
+type spdxChecksum struct {
+	Algorithm     string `json:"algorithm"`
+	ChecksumValue string `json:"checksumValue"`
+}
+
+func hasSHA256(checksums []spdxChecksum, want string) bool {
+	for _, checksum := range checksums {
+		if checksum.Algorithm == "SHA256" && strings.ToLower(checksum.ChecksumValue) == want {
+			return true
+		}
+	}
+	return false
+}
+
+// validateSPDX22File requires an SPDX 2.2 document that lists this target's
+// static library with its released SHA-256.
+func validateSPDX22File(root, filename string, target provenanceTarget) error {
+	var document struct {
+		SPDXVersion       string `json:"spdxVersion"`
+		SPDXID            string `json:"SPDXID"`
+		DocumentNamespace string `json:"documentNamespace"`
+		Files             []struct {
+			FileName  string         `json:"fileName"`
+			Checksums []spdxChecksum `json:"checksums"`
+		} `json:"files"`
+	}
+	if err := readJSONFile(root, filename, &document); err != nil {
+		return err
+	}
+	if document.SPDXVersion != "SPDX-2.2" || document.SPDXID != "SPDXRef-DOCUMENT" || document.DocumentNamespace == "" {
+		return errors.New("is not an SPDX 2.2 document")
+	}
+	archive := "./" + path.Base(target.StaticLibraryPath)
+	for _, file := range document.Files {
+		if file.FileName == archive && hasSHA256(file.Checksums, target.StaticLibrarySHA256) {
+			return nil
+		}
+	}
+	return fmt.Errorf("does not describe %s with SHA256 %s", archive, target.StaticLibrarySHA256)
+}
+
+// validateComponentSBOMFile requires an SPDX 2.3 document that describes this
+// target's static library by its released SHA-256 and declares a license for
+// every package.
+func validateComponentSBOMFile(root, filename string, target provenanceTarget) error {
+	var document struct {
+		SPDXVersion       string `json:"spdxVersion"`
+		SPDXID            string `json:"SPDXID"`
+		DocumentNamespace string `json:"documentNamespace"`
+		Files             []struct {
+			SPDXID    string         `json:"SPDXID"`
+			FileName  string         `json:"fileName"`
+			Checksums []spdxChecksum `json:"checksums"`
+		} `json:"files"`
+		Packages []struct {
+			Name            string `json:"name"`
+			VersionInfo     string `json:"versionInfo"`
+			LicenseDeclared string `json:"licenseDeclared"`
+		} `json:"packages"`
+		Relationships []struct {
+			SPDXElementID      string `json:"spdxElementId"`
+			RelationshipType   string `json:"relationshipType"`
+			RelatedSPDXElement string `json:"relatedSpdxElement"`
+		} `json:"relationships"`
+	}
+	if err := readJSONFile(root, filename, &document); err != nil {
+		return err
+	}
+	if document.SPDXVersion != "SPDX-2.3" || document.SPDXID != "SPDXRef-DOCUMENT" || document.DocumentNamespace == "" {
+		return errors.New("is not an SPDX 2.3 document")
+	}
+	described := make(map[string]bool)
+	for _, relationship := range document.Relationships {
+		if relationship.SPDXElementID == "SPDXRef-DOCUMENT" && relationship.RelationshipType == "DESCRIBES" {
+			described[relationship.RelatedSPDXElement] = true
+		}
+	}
+	archive := "./" + path.Base(target.StaticLibraryPath)
+	describesArchive := false
+	for _, file := range document.Files {
+		if file.FileName == archive && file.SPDXID != "" && described[file.SPDXID] && hasSHA256(file.Checksums, target.StaticLibrarySHA256) {
+			describesArchive = true
+			break
+		}
+	}
+	if !describesArchive {
+		return fmt.Errorf("does not describe %s with SHA256 %s", archive, target.StaticLibrarySHA256)
+	}
+	if len(document.Packages) == 0 {
+		return errors.New("lists no packages")
+	}
+	for _, pkg := range document.Packages {
+		switch strings.ToUpper(strings.TrimSpace(pkg.LicenseDeclared)) {
+		case "", "NOASSERTION", "NONE":
+			return fmt.Errorf("package %s %s declares no license", pkg.Name, pkg.VersionInfo)
+		}
+	}
+	return nil
+}
+
+// validateSPDX3File requires an SPDX 3 JSON-LD document whose software_File
+// for this target's static library is verified by its released SHA-256.
+func validateSPDX3File(root, filename string, target provenanceTarget) error {
+	var document struct {
+		Context string            `json:"@context"`
+		Graph   []json.RawMessage `json:"@graph"`
+	}
+	if err := readJSONFile(root, filename, &document); err != nil {
+		return err
+	}
+	if !strings.HasPrefix(document.Context, "https://spdx.org/rdf/3.") || len(document.Graph) == 0 {
+		return errors.New("is not an SPDX 3 JSON-LD document")
+	}
+	type element struct {
+		Type          string            `json:"type"`
+		ID            string            `json:"@id"`
+		Name          string            `json:"name"`
+		VerifiedUsing []json.RawMessage `json:"verifiedUsing"`
+		Algorithm     string            `json:"algorithm"`
+		HashValue     string            `json:"hashValue"`
+	}
+	sha256Hashes := make(map[string]string)
+	var archiveFiles []element
+	archive := "./" + path.Base(target.StaticLibraryPath)
+	for _, raw := range document.Graph {
+		var current element
+		if err := json.Unmarshal(raw, &current); err != nil {
+			continue
+		}
+		switch {
+		case current.Type == "Hash" && current.Algorithm == "sha256":
+			sha256Hashes[current.ID] = strings.ToLower(current.HashValue)
+		case current.Type == "software_File" && current.Name == archive:
+			archiveFiles = append(archiveFiles, current)
+		}
+	}
+	for _, file := range archiveFiles {
+		for _, raw := range file.VerifiedUsing {
+			var hashID string
+			if json.Unmarshal(raw, &hashID) == nil && sha256Hashes[hashID] == target.StaticLibrarySHA256 {
+				return nil
+			}
+		}
+	}
+	return fmt.Errorf("does not describe %s with SHA256 %s", archive, target.StaticLibrarySHA256)
+}
+
+// validateRootSBOMReferences requires every external document referenced by
+// the root SBOM to be published, matched by SHA-1, as a bound module SBOM.
+func validateRootSBOMReferences(repo repository) error {
+	published := make(map[string]struct{})
+	for _, target := range repo.provenance.Targets {
+		if target.SBOMSHA256 == "" {
+			continue
+		}
+		for _, name := range []string{sbomFile, sbom3File, componentSBOMFile} {
+			sum, err := sha1File(filepath.Join(repo.root, filepath.FromSlash(target.ModulePath), name))
+			if err != nil {
+				return err
+			}
+			published[sum] = struct{}{}
+		}
+	}
+	if len(published) == 0 {
+		return nil
+	}
+	var document struct {
+		ExternalDocumentRefs []struct {
+			ExternalDocumentID string `json:"externalDocumentId"`
+			Checksum           struct {
+				Algorithm     string `json:"algorithm"`
+				ChecksumValue string `json:"checksumValue"`
+			} `json:"checksum"`
+		} `json:"externalDocumentRefs"`
+	}
+	if err := readJSONFile(repo.root, filepath.Join(repo.root, filepath.FromSlash(rootSBOMPath)), &document); err != nil {
+		return fmt.Errorf("root SBOM %s: %w", rootSBOMPath, err)
+	}
+	for _, reference := range document.ExternalDocumentRefs {
+		if reference.Checksum.Algorithm != "SHA1" {
+			return fmt.Errorf("root SBOM reference %q uses unsupported checksum algorithm %q", reference.ExternalDocumentID, reference.Checksum.Algorithm)
+		}
+		if _, exists := published[strings.ToLower(reference.Checksum.ChecksumValue)]; !exists {
+			return fmt.Errorf("root SBOM references %q (SHA1 %s), which no module publishes", reference.ExternalDocumentID, reference.Checksum.ChecksumValue)
+		}
+	}
+	return nil
+}
+
+func readJSONFile(root, filename string, value any) error {
+	if err := requireRegularFile(root, filename); err != nil {
+		return err
+	}
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return err
+	}
+	if err := json.Unmarshal(contents, value); err != nil {
+		return fmt.Errorf("must be valid JSON: %w", err)
+	}
+	return nil
+}
+
+func sha1File(filename string) (string, error) {
+	contents, err := os.ReadFile(filename)
+	if err != nil {
+		return "", err
+	}
+	sum := sha1.Sum(contents)
+	return hex.EncodeToString(sum[:]), nil
+}
+
 func validateVendoredModule(workDirectory, moduleImport, moduleDirectory string) error {
 	vendoredModule := filepath.Join(workDirectory, "vendor", filepath.FromSlash(moduleImport))
-	for _, relative := range []string{"azurecosmosdriver.h", "libazurecosmosdriver.a"} {
+	vendoredFiles := []string{"azurecosmosdriver.h", "libazurecosmosdriver.a"}
+	for _, evidence := range []string{noticeFile, sbomFile, sbom3File, componentSBOMFile} {
+		if isRegularFile(filepath.Join(moduleDirectory, evidence)) {
+			vendoredFiles = append(vendoredFiles, evidence)
+		}
+	}
+	for _, relative := range vendoredFiles {
 		source := filepath.Join(moduleDirectory, relative)
 		vendored := filepath.Join(vendoredModule, relative)
 		if err := requireRegularFile(workDirectory, vendored); err != nil {
