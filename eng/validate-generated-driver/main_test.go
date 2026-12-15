@@ -4,6 +4,7 @@
 package main
 
 import (
+	"crypto/sha1"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -250,6 +251,314 @@ func TestValidateIntegrityAgainstBaseRejectsPublishedTargetRemoval(t *testing.T)
 	}
 }
 
+func TestValidateIntegrityAcceptsBoundNotice(t *testing.T) {
+	root := writeFixture(t)
+	bindTestNotice(t, root, "Third-party notices\n")
+	if err := validateIntegrity(root, io.Discard); err != nil {
+		t.Fatalf("validateIntegrity() error = %v", err)
+	}
+}
+
+func TestValidateIntegrityRejectsInvalidNotice(t *testing.T) {
+	noticePath := func(root string) string { return filepath.Join(root, "linux", "amd64", noticeFile) }
+	for _, test := range []struct {
+		name   string
+		mutate func(*testing.T, string)
+		want   string
+	}{
+		{
+			name: "unbound notice under schema 2",
+			mutate: func(t *testing.T, root string) {
+				writeTestFile(t, noticePath(root), "Third-party notices\n")
+			},
+			want: "unexpected file under generated platform roots",
+		},
+		{
+			name: "notice hash under schema 2",
+			mutate: func(t *testing.T, root string) {
+				manifest := readTestProvenance(t, root)
+				manifest.Targets[0].NoticeSHA256 = testHash("Third-party notices\n")
+				writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			},
+			want: "requires provenance schema_version 3",
+		},
+		{
+			name: "schema 3 without evidence",
+			mutate: func(t *testing.T, root string) {
+				bindTestNotice(t, root, "Third-party notices\n")
+				manifest := readTestProvenance(t, root)
+				manifest.Targets[0].NoticeSHA256 = ""
+				writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			},
+			want: "binds no module evidence",
+		},
+		{
+			name: "missing notice",
+			mutate: func(t *testing.T, root string) {
+				bindTestNotice(t, root, "Third-party notices\n")
+				if err := os.Remove(noticePath(root)); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: `required file "linux/amd64/NOTICE.txt"`,
+		},
+		{
+			name: "tampered notice",
+			mutate: func(t *testing.T, root string) {
+				bindTestNotice(t, root, "Third-party notices\n")
+				writeTestFile(t, noticePath(root), "edited after release\n")
+			},
+			want: "NOTICE.txt SHA256 mismatch",
+		},
+		{
+			name: "empty notice",
+			mutate: func(t *testing.T, root string) {
+				bindTestNotice(t, root, "\n")
+			},
+			want: "must not be empty",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := writeFixture(t)
+			test.mutate(t, root)
+			err := validateIntegrity(root, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validateIntegrity() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateIntegrityAgainstBaseRejectsDroppedEvidence(t *testing.T) {
+	for _, test := range []struct {
+		name   string
+		bind   func(*testing.T, string)
+		remove []string
+		clear  func(*provenanceTarget)
+		want   string
+	}{
+		{
+			name:   "notice",
+			bind:   func(t *testing.T, root string) { bindTestNotice(t, root, "Third-party notices\n") },
+			remove: []string{noticeFile},
+			clear:  func(target *provenanceTarget) { target.NoticeSHA256 = "" },
+			want:   "cannot drop its NOTICE.txt",
+		},
+		{
+			name:   "SBOMs",
+			bind:   bindDefaultTestSBOMs,
+			remove: []string{sbomFile, sbom3File, componentSBOMFile},
+			clear: func(target *provenanceTarget) {
+				target.SBOMSHA256 = ""
+				target.SBOMSPDX3SHA256 = ""
+				target.ComponentSBOMSHA256 = ""
+			},
+			want: "cannot drop its sbom.spdx.json",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := writeFixture(t)
+			test.bind(t, root)
+			commitFixture(t, root)
+
+			manifest := readTestProvenance(t, root)
+			manifest.SchemaVersion = 2
+			test.clear(&manifest.Targets[0])
+			writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			for _, name := range test.remove {
+				if err := os.Remove(filepath.Join(root, "linux", "amd64", name)); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			err := validateIntegrityAgainstBase(root, "HEAD", io.Discard)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validateIntegrityAgainstBase() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateIntegrityAcceptsBoundSBOMs(t *testing.T) {
+	root := writeFixture(t)
+	bindTestNotice(t, root, "Third-party notices\n")
+	bindDefaultTestSBOMs(t, root)
+	if err := validateIntegrity(root, io.Discard); err != nil {
+		t.Fatalf("validateIntegrity() error = %v", err)
+	}
+}
+
+func TestValidateIntegrityRejectsInvalidSBOM(t *testing.T) {
+	sbomPath := func(root string) string { return filepath.Join(root, "linux", "amd64", sbomFile) }
+	archiveHash := testHash("representative-static-archive")
+	for _, test := range []struct {
+		name   string
+		mutate func(*testing.T, string)
+		want   string
+	}{
+		{
+			name: "unbound SBOM under schema 2",
+			mutate: func(t *testing.T, root string) {
+				writeTestFile(t, sbomPath(root), testSPDX22(archiveHash))
+			},
+			want: "unexpected file under generated platform roots",
+		},
+		{
+			name: "SBOM hash under schema 2",
+			mutate: func(t *testing.T, root string) {
+				manifest := readTestProvenance(t, root)
+				manifest.Targets[0].SBOMSHA256 = testHash(testSPDX22(archiveHash))
+				manifest.Targets[0].SBOMSPDX3SHA256 = testHash(testSPDX3(archiveHash))
+				writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			},
+			want: "requires provenance schema_version 3",
+		},
+		{
+			name: "missing SPDX 3.0 binding",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				manifest := readTestProvenance(t, root)
+				manifest.Targets[0].SBOMSPDX3SHA256 = ""
+				writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			},
+			want: "must bind all three SBOMs",
+		},
+		{
+			name: "only the 1ES SBOMs bound",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				if err := os.Remove(filepath.Join(root, "linux", "amd64", componentSBOMFile)); err != nil {
+					t.Fatal(err)
+				}
+				manifest := readTestProvenance(t, root)
+				manifest.Targets[0].ComponentSBOMSHA256 = ""
+				writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+			},
+			want: "must bind all three SBOMs",
+		},
+		{
+			name: "only the component SBOM bound",
+			mutate: func(t *testing.T, root string) {
+				bindTestComponentSBOM(t, root, testComponentSPDX(archiveHash, "MIT"))
+			},
+			want: "must bind all three SBOMs",
+		},
+		{
+			name: "tampered component SBOM",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				writeTestFile(t, filepath.Join(root, "linux", "amd64", componentSBOMFile), testComponentSPDX(archiveHash, "MIT"))
+			},
+			want: "libazurecosmosdriver.spdx.json SHA256 mismatch",
+		},
+		{
+			name: "tampered SBOM",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				writeTestFile(t, sbomPath(root), strings.Replace(testSPDX22(archiveHash), "/test/1", "/test/edited", 1))
+			},
+			want: "sbom.spdx.json SHA256 mismatch",
+		},
+		{
+			name: "SPDX 2.2 SBOM for another archive",
+			mutate: func(t *testing.T, root string) {
+				bindTestSBOMs(t, root, testSPDX22(testHash("other-archive")), testSPDX3(archiveHash))
+			},
+			want: "sbom.spdx.json: does not describe ./libazurecosmosdriver.a",
+		},
+		{
+			name: "SPDX 3 SBOM for another archive",
+			mutate: func(t *testing.T, root string) {
+				bindTestSBOMs(t, root, testSPDX22(archiveHash), testSPDX3(testHash("other-archive")))
+			},
+			want: "sbom.spdx3.json: does not describe ./libazurecosmosdriver.a",
+		},
+		{
+			name: "not an SPDX document",
+			mutate: func(t *testing.T, root string) {
+				bindTestSBOMs(t, root, `{"name":"not spdx"}`+"\n", testSPDX3(archiveHash))
+			},
+			want: "is not an SPDX 2.2 document",
+		},
+		{
+			name: "root SBOM references an unpublished document",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				writeTestRootSBOM(t, root, testSPDX22(archiveHash), testSPDX3(archiveHash), "unpublished per-target SBOM")
+			},
+			want: "which no module publishes",
+		},
+		{
+			name: "missing root SBOM",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				if err := os.Remove(filepath.Join(root, filepath.FromSlash(rootSBOMPath))); err != nil {
+					t.Fatal(err)
+				}
+			},
+			want: "root SBOM _manifest/spdx_2.2/manifest.spdx.json",
+		},
+		{
+			name: "component SBOM for another archive",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				bindTestComponentSBOM(t, root, testComponentSPDX(testHash("other-archive"), "MIT"))
+			},
+			want: "libazurecosmosdriver.spdx.json: does not describe ./libazurecosmosdriver.a",
+		},
+		{
+			name: "component SBOM package without a declared license",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				bindTestComponentSBOM(t, root, testComponentSPDX(archiveHash, "NOASSERTION"))
+			},
+			want: "package alpha 1.0.0 declares no license",
+		},
+		{
+			name: "component SBOM in another SPDX version",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				bindTestComponentSBOM(t, root, strings.Replace(testComponentSPDX(archiveHash, "MIT"), "SPDX-2.3", "SPDX-2.2", 1))
+			},
+			want: "is not an SPDX 2.3 document",
+		},
+		{
+			name: "component SBOM does not describe the archive",
+			mutate: func(t *testing.T, root string) {
+				bindDefaultTestSBOMs(t, root)
+				bindTestComponentSBOM(t, root, strings.Replace(testComponentSPDX(archiveHash, "MIT"), "DESCRIBES", "CONTAINS", 1))
+			},
+			want: "libazurecosmosdriver.spdx.json: does not describe ./libazurecosmosdriver.a",
+		},
+	} {
+		t.Run(test.name, func(t *testing.T) {
+			root := writeFixture(t)
+			test.mutate(t, root)
+			err := validateIntegrity(root, io.Discard)
+			if err == nil || !strings.Contains(err.Error(), test.want) {
+				t.Fatalf("validateIntegrity() error = %v, want %q", err, test.want)
+			}
+		})
+	}
+}
+
+func TestValidateIntegrityRejectsInconsistentTargetEvidence(t *testing.T) {
+	root := writeMatrixFixture(t)
+	manifest := readTestProvenance(t, root)
+	manifest.SchemaVersion = evidenceSchemaVersion
+	manifest.Targets[0].NoticeSHA256 = testHash("notice")
+	manifest.Targets[1].NoticeSHA256 = testHash("notice")
+	manifest.Targets[1].SBOMSHA256 = testHash("sbom")
+	manifest.Targets[1].SBOMSPDX3SHA256 = testHash("sbom3")
+	manifest.Targets[1].ComponentSBOMSHA256 = testHash("component")
+	writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+
+	err := validateIntegrity(root, io.Discard)
+	if err == nil || !strings.Contains(err.Error(), "but other targets bind [NOTICE.txt]") {
+		t.Fatalf("validateIntegrity() error = %v, want inconsistent evidence failure", err)
+	}
+}
+
 func TestValidateVendoredModule(t *testing.T) {
 	workDirectory := t.TempDir()
 	moduleDirectory := t.TempDir()
@@ -285,34 +594,48 @@ func TestValidateVendoredModule(t *testing.T) {
 }
 
 func TestGoModVendorPreservesNativeFiles(t *testing.T) {
-	root := writeFixture(t)
-	moduleDirectory := filepath.Join(root, "linux", "amd64")
-	moduleImport := moduleRoot + "/linux/amd64"
-	workDirectory := t.TempDir()
-	writeTestFile(
-		t,
-		filepath.Join(workDirectory, "go.mod"),
-		fmt.Sprintf(
-			"module cosmos-driver-vendor-test\n\ngo 1.25.0\n\nrequire %s v0.0.0\n\nreplace %s => %s\n",
-			moduleImport,
-			moduleImport,
-			filepath.ToSlash(moduleDirectory),
-		),
-	)
-	writeTestFile(
-		t,
-		filepath.Join(workDirectory, "main.go"),
-		fmt.Sprintf("package main\n\nimport _ %q\n\nfunc main() {}\n", moduleImport),
-	)
+	for _, withEvidence := range []bool{false, true} {
+		t.Run(fmt.Sprintf("evidence=%t", withEvidence), func(t *testing.T) {
+			root := writeFixture(t)
+			if withEvidence {
+				bindTestNotice(t, root, "Third-party notices\n")
+				bindDefaultTestSBOMs(t, root)
+			}
+			moduleDirectory := filepath.Join(root, "linux", "amd64")
+			moduleImport := moduleRoot + "/linux/amd64"
+			workDirectory := t.TempDir()
+			writeTestFile(
+				t,
+				filepath.Join(workDirectory, "go.mod"),
+				fmt.Sprintf(
+					"module cosmos-driver-vendor-test\n\ngo 1.25.0\n\nrequire %s v0.0.0\n\nreplace %s => %s\n",
+					moduleImport,
+					moduleImport,
+					filepath.ToSlash(moduleDirectory),
+				),
+			)
+			writeTestFile(
+				t,
+				filepath.Join(workDirectory, "main.go"),
+				fmt.Sprintf("package main\n\nimport _ %q\n\nfunc main() {}\n", moduleImport),
+			)
 
-	command := exec.Command("go", "mod", "vendor")
-	command.Dir = workDirectory
-	command.Env = append(os.Environ(), "CGO_ENABLED=1", "GOOS=linux", "GOARCH=amd64")
-	if output, err := command.CombinedOutput(); err != nil {
-		t.Fatalf("go mod vendor failed: %v\n%s", err, output)
-	}
-	if err := validateVendoredModule(workDirectory, moduleImport, moduleDirectory); err != nil {
-		t.Fatalf("validateVendoredModule() after go mod vendor error = %v", err)
+			command := exec.Command("go", "mod", "vendor")
+			command.Dir = workDirectory
+			command.Env = append(os.Environ(), "CGO_ENABLED=1", "GOOS=linux", "GOARCH=amd64")
+			if output, err := command.CombinedOutput(); err != nil {
+				t.Fatalf("go mod vendor failed: %v\n%s", err, output)
+			}
+			if err := validateVendoredModule(workDirectory, moduleImport, moduleDirectory); err != nil {
+				t.Fatalf("validateVendoredModule() after go mod vendor error = %v", err)
+			}
+			for _, evidence := range []string{noticeFile, sbomFile, sbom3File, componentSBOMFile} {
+				vendored := filepath.Join(workDirectory, "vendor", filepath.FromSlash(moduleImport), evidence)
+				if got := isRegularFile(vendored); got != withEvidence {
+					t.Fatalf("vendored %s present = %t, want %t", evidence, got, withEvidence)
+				}
+			}
+		})
 	}
 }
 
@@ -430,6 +753,87 @@ import "C"
 	})
 	writeTestFile(t, filepath.Join(root, "SHA256SUMS"), checksums.String())
 	return root
+}
+
+// bindTestNotice writes NOTICE.txt into the single-target fixture and binds it
+// through a schema 3 provenance document.
+func bindTestNotice(t *testing.T, root, contents string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(root, "linux", "amd64", noticeFile), contents)
+	manifest := readTestProvenance(t, root)
+	manifest.SchemaVersion = evidenceSchemaVersion
+	manifest.Targets[0].NoticeSHA256 = testHash(contents)
+	writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+}
+
+func bindDefaultTestSBOMs(t *testing.T, root string) {
+	t.Helper()
+	archiveHash := readTestProvenance(t, root).Targets[0].StaticLibrarySHA256
+	bindTestSBOMs(t, root, testSPDX22(archiveHash), testSPDX3(archiveHash))
+}
+
+// bindTestSBOMs binds the full bundle. The combined 1ES SBOM references the two 1ES documents.
+func bindTestSBOMs(t *testing.T, root, spdx22, spdx3 string) {
+	t.Helper()
+	moduleDirectory := filepath.Join(root, "linux", "amd64")
+	writeTestFile(t, filepath.Join(moduleDirectory, sbomFile), spdx22)
+	writeTestFile(t, filepath.Join(moduleDirectory, sbom3File), spdx3)
+	manifest := readTestProvenance(t, root)
+	manifest.SchemaVersion = evidenceSchemaVersion
+	manifest.Targets[0].SBOMSHA256 = testHash(spdx22)
+	manifest.Targets[0].SBOMSPDX3SHA256 = testHash(spdx3)
+	writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+	writeTestRootSBOM(t, root, spdx22, spdx3)
+	bindTestComponentSBOM(t, root, testComponentSPDX(manifest.Targets[0].StaticLibrarySHA256, "MIT OR Apache-2.0"))
+}
+
+func writeTestRootSBOM(t *testing.T, root string, documents ...string) {
+	t.Helper()
+	type checksum struct {
+		Algorithm     string `json:"algorithm"`
+		ChecksumValue string `json:"checksumValue"`
+	}
+	type reference struct {
+		ExternalDocumentID string   `json:"externalDocumentId"`
+		SPDXDocument       string   `json:"spdxDocument"`
+		Checksum           checksum `json:"checksum"`
+	}
+	references := make([]reference, 0, len(documents))
+	for index, document := range documents {
+		sum := sha1.Sum([]byte(document))
+		references = append(references, reference{
+			ExternalDocumentID: fmt.Sprintf("DocumentRef-target-%d", index),
+			SPDXDocument:       fmt.Sprintf("https://sbom.microsoft/test/%d", index),
+			Checksum:           checksum{"SHA1", hex.EncodeToString(sum[:])},
+		})
+	}
+	writeTestJSON(t, filepath.Join(root, filepath.FromSlash(rootSBOMPath)), map[string]any{
+		"spdxVersion":          "SPDX-2.2",
+		"externalDocumentRefs": references,
+	})
+}
+
+func testSPDX22(archiveSHA256 string) string {
+	return fmt.Sprintf(`{"spdxVersion":"SPDX-2.2","SPDXID":"SPDXRef-DOCUMENT","documentNamespace":"https://sbom.microsoft/test/1","files":[{"fileName":"./libazurecosmosdriver.a","checksums":[{"algorithm":"SHA256","checksumValue":%q}]}]}`+"\n", archiveSHA256)
+}
+
+func testSPDX3(archiveSHA256 string) string {
+	return fmt.Sprintf(`{"@context":"https://spdx.org/rdf/3.0.1/spdx-context.jsonld","@graph":[{"type":"software_File","name":"./libazurecosmosdriver.a","verifiedUsing":["urn:test:hash"]},{"type":"Hash","@id":"urn:test:hash","algorithm":"sha256","hashValue":%q}]}`+"\n", archiveSHA256)
+}
+
+// bindTestComponentSBOM writes the component SBOM into the single-target
+// fixture and binds it through schema 3 provenance.
+func bindTestComponentSBOM(t *testing.T, root, contents string) {
+	t.Helper()
+	writeTestFile(t, filepath.Join(root, "linux", "amd64", componentSBOMFile), contents)
+	manifest := readTestProvenance(t, root)
+	manifest.SchemaVersion = evidenceSchemaVersion
+	manifest.Targets[0].ComponentSBOMSHA256 = testHash(contents)
+	writeTestJSON(t, filepath.Join(root, "provenance.json"), manifest)
+}
+
+func testComponentSPDX(archiveSHA256, license string) string {
+	return fmt.Sprintf(`{"spdxVersion":"SPDX-2.3","SPDXID":"SPDXRef-DOCUMENT","documentNamespace":"https://github.com/Azure/azure-sdk-for-rust/spdx/test","files":[{"SPDXID":"SPDXRef-File-archive","fileName":"./libazurecosmosdriver.a","checksums":[{"algorithm":"SHA256","checksumValue":%q}]}],"packages":[{"SPDXID":"SPDXRef-Package-alpha","name":"alpha","versionInfo":"1.0.0","licenseDeclared":%q}],"relationships":[{"spdxElementId":"SPDXRef-DOCUMENT","relationshipType":"DESCRIBES","relatedSpdxElement":"SPDXRef-File-archive"}]}`+"\n", archiveSHA256, license)
 }
 
 func readTestProvenance(t *testing.T, root string) provenance {
